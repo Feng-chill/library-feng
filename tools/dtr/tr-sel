@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Super+T: 翻译当前 Wayland PRIMARY 选区；默认英译中。
+set -u
+export PATH="/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin"
+
+target=zh
+source=primary
+while (($#)); do
+    case "$1" in
+        --to) shift; target="${1:-}" ;;
+        --clipboard) source=clipboard ;;
+        *) printf 'tr-sel: 未知参数 %s\n' "$1" >&2; exit 2 ;;
+    esac
+    shift
+done
+if [[ "$target" != zh && "$target" != en ]]; then
+    printf 'tr-sel: --to 只支持 zh 或 en\n' >&2
+    exit 2
+fi
+
+if [[ "$source" == primary ]]; then
+    original="$(wl-paste --primary --no-newline 2>/dev/null || true)"
+else
+    original="$(wl-paste --no-newline 2>/dev/null || true)"
+fi
+if [[ -z "${original//[[:space:]]/}" ]]; then
+    if [[ "${TR_SEL_STDOUT:-0}" == 1 ]]; then
+        printf 'tr-sel: 没有可翻译的文字\n' >&2
+    else
+        zenity --info --title="划词翻译" --text="没有选中的文字。请选中英文后按 Super+T。" --width=380 2>/dev/null || true
+    fi
+    exit 1
+fi
+
+# 快捷键入口一次处理有限长度；超长文本请使用 dtr 管道。
+if ((${#original} > 12000)); then
+    printf 'tr-sel: 选区超过 12000 字符，请使用 dtr 翻译长文\n' >&2
+    if [[ "${TR_SEL_STDOUT:-0}" != 1 ]]; then
+        zenity --error --title="划词翻译" --text="选区超过 12000 字符，请使用 dtr 翻译长文。" 2>/dev/null || true
+    fi
+    exit 2
+fi
+
+result_file="$(mktemp)"
+error_file="$(mktemp)"
+trap 'rm -f "$result_file" "$error_file"' EXIT
+printf '%s' "$original" | timeout 120 "$HOME/.local/bin/trtool" api auto "$target" >"$result_file" 2>"$error_file"
+rc=$?
+if ((rc != 0)); then
+    message="$(cat "$error_file")"
+    if ((rc == 124)); then message="翻译超时，请稍后重试。"; fi
+    [[ -n "$message" ]] || message="翻译失败（退出码 $rc）"
+    if [[ "${TR_SEL_STDOUT:-0}" == 1 ]]; then
+        printf '%s\n' "$message" >&2
+    else
+        zenity --error --title="划词翻译" --text="$message" --width=480 2>/dev/null || true
+    fi
+    exit "$rc"
+fi
+
+if [[ "${TR_SEL_STDOUT:-0}" == 1 ]]; then
+    cat "$result_file"
+    cat "$error_file" >&2
+    exit 0
+fi
+
+label="英 → 中"
+[[ "$target" == en ]] && label="中 → 英"
+{
+    printf '【原文】\n%s\n\n【译文】\n' "$original"
+    cat "$result_file"
+    if [[ -s "$error_file" ]]; then
+        printf '\n%s\n' "$(cat "$error_file")"
+    fi
+} | zenity --text-info --editable --title="划词翻译 · $label" --width=640 --height=420 2>/dev/null || true
