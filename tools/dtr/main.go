@@ -93,6 +93,7 @@ type translator struct {
 	conf       config
 	client     *http.Client
 	endpoint   string
+	manual     bool
 	onThrottle func()
 }
 
@@ -112,8 +113,9 @@ func prompt(target, custom string, layout bool) string {
 		p = fmt.Sprintf("You are a professional translation engine. Translate the user's text into %s.\n"+
 			"Rules:\n"+
 			"- Preserve the complete meaning and the same number of paragraphs. Do not add, remove, merge or summarize any information.\n"+
-			"- You may improve the layout and readability (indentation, spacing, list formatting) for the target reader, as long as nothing is added or removed.\n"+
-			"- Avoid extremely long lines: keep the original paragraph structure where possible, and wrap long paragraphs into lines of reasonable width (roughly 80-100 characters).\n"+
+			"- Keep blank lines between paragraphs. Write each prose paragraph as one continuous line. Never justify text with spaces or insert spaces between Chinese characters.\n"+
+			"- Keep headings on separate lines. Preserve indentation, option columns, command syntax and code examples. Translate all prose, including sentence fragments before and after code.\n"+
+			"- In Chinese prose, separate Latin words and technical tokens from adjacent Chinese characters with a single space.\n"+
 			"- Keep technical tokens unchanged: command names, option flags (e.g. -a, --all), code, file paths, URLs, ALL_CAPS placeholders, environment variables.\n"+
 			"- Translate section headings (NAME, SYNOPSIS, DESCRIPTION, OPTIONS, ...) into the target language.\n"+
 			"- Output only the translation. No explanations, no notes, no quotes.\n"+
@@ -158,7 +160,7 @@ func (t *translator) request(ctx context.Context, input, target, custom string, 
 	}
 	body, _ := json.Marshal(map[string]any{
 		"model":       t.conf.Model,
-		"messages":    []map[string]string{{"role": "system", "content": prompt(target, custom, layout)}, {"role": "user", "content": input}},
+		"messages":    []map[string]string{{"role": "system", "content": prompt(target, custom, layout || t.manual)}, {"role": "user", "content": input}},
 		"thinking":    map[string]string{"type": "disabled"},
 		"temperature": temperature,
 		"stream":      false,
@@ -308,10 +310,49 @@ func targetLanguage(s string) string {
 	return "zh"
 }
 
-func splitLong(s string, limit int) []string {
+var manTitle = regexp.MustCompile(`^[^\s()]+\([0-9][[:alnum:]]*\)$`)
+
+func isManual(text string) bool {
+	line, _, _ := strings.Cut(text, "\n")
+	f := strings.Fields(line)
+	return len(f) >= 3 && f[0] == f[len(f)-1] && manTitle.MatchString(f[0])
+}
+
+func indent(s string) string { return s[:len(s)-len(strings.TrimLeft(s, " \t"))] }
+
+// 只合并 man 正文的续行。保留命令、表格、选项和示例的物理行。
+func manualParagraph(para string) string {
+	lines := strings.Split(para, "\n")
+	if strings.HasPrefix(para, "SYNOPSIS\n") {
+		return para
+	}
 	var out []string
-	for utf8.RuneCountInString(s) > limit {
-		r := []rune(s)
+	for i, line := range lines {
+		body := strings.TrimSpace(line)
+		if i > 0 && indent(line) == "       " && indent(lines[i-1]) == indent(line) &&
+			utf8.RuneCountInString(lines[i-1]) >= 50 && !strings.HasPrefix(body, "-") &&
+			!strings.Contains(body, "    ") && !strings.Contains(strings.TrimSpace(lines[i-1]), "    ") {
+			last := len(out) - 1
+			prev := strings.TrimRight(out[last], " \t")
+			switch {
+			case strings.HasSuffix(prev, "‐"): // groff 自动断词
+				out[last] = strings.TrimSuffix(prev, "‐") + body
+			case strings.HasSuffix(prev, "-"):
+				out[last] = prev + body
+			default:
+				out[last] = prev + " " + body
+			}
+		} else {
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func splitLong(s string, limit int, formatted bool) []string {
+	var out []string
+	r := []rune(s)
+	for len(r) > limit {
 		cut := limit
 		for i := limit; i > limit/2; i-- {
 			if unicode.IsSpace(r[i-1]) {
@@ -319,44 +360,124 @@ func splitLong(s string, limit int) []string {
 				break
 			}
 		}
-		out = append(out, strings.TrimSpace(string(r[:cut])))
-		s = strings.TrimSpace(string(r[cut:]))
+		if formatted {
+			for i := limit; i > limit/3; i-- {
+				if r[i-1] == '\n' || strings.ContainsRune("。！？", r[i-1]) || (strings.ContainsRune(".?!", r[i-1]) && unicode.IsSpace(r[i])) {
+					cut = i
+					break
+				}
+			}
+		}
+		if formatted && r[cut] == '\n' {
+			out = append(out, string(r[:cut])+"\n")
+			r = r[cut+1:]
+			continue
+		}
+		if formatted && r[cut-1] == '\n' {
+			out = append(out, string(r[:cut]))
+			r = r[cut:]
+			continue
+		}
+		out = append(out, strings.TrimRightFunc(string(r[:cut]), unicode.IsSpace))
+		r = r[cut:]
+		for len(r) > 0 && unicode.IsSpace(r[0]) {
+			r = r[1:]
+		}
 	}
-	if s != "" {
-		out = append(out, s)
+	if len(r) > 0 {
+		out = append(out, string(r))
 	}
 	return out
 }
 
-func chunks(s string, limit int) []string {
-	var result []string
-	var buf string
-	flush := func() {
-		if buf != "" {
-			result = append(result, buf)
-			buf = ""
-		}
-	}
-	for _, para := range paraRE.Split(strings.TrimSpace(s), -1) {
-		para = strings.TrimSpace(para)
-		if para == "" {
+type document struct {
+	parts     []string
+	separator []string
+	formatted bool
+}
+
+func prepareDocument(s string, limit int, layout bool) document {
+	manual := isManual(s)
+	doc := document{formatted: layout || manual}
+	for _, para := range paraRE.Split(strings.Trim(s, "\r\n"), -1) {
+		if strings.TrimSpace(para) == "" {
 			continue
 		}
-		for _, piece := range splitLong(para, limit) {
-			if buf == "" {
-				buf = piece
-				continue
-			}
-			if utf8.RuneCountInString(buf)+2+utf8.RuneCountInString(piece) <= limit {
-				buf += "\n\n" + piece
+		if !doc.formatted {
+			para = strings.TrimSpace(para)
+		}
+		if manual {
+			para = manualParagraph(para)
+		}
+		for i, piece := range splitLong(para, limit, doc.formatted) {
+			n := len(doc.parts)
+			if n > 0 && i == 0 && utf8.RuneCountInString(doc.parts[n-1])+2+utf8.RuneCountInString(piece) <= limit {
+				doc.parts[n-1] += "\n\n" + piece
 			} else {
-				flush()
-				buf = piece
+				doc.parts = append(doc.parts, piece)
+				sep := "\n\n"
+				if i > 0 && doc.formatted {
+					sep = ""
+					if strings.HasSuffix(doc.parts[n-1], "\n") {
+						doc.parts[n-1] = strings.TrimSuffix(doc.parts[n-1], "\n")
+						sep = "\n"
+					}
+				}
+				doc.separator = append(doc.separator, sep)
 			}
 		}
 	}
-	flush()
-	return result
+	return doc
+}
+
+func (d document) join(values []string, target string) string {
+	if !d.formatted {
+		return strings.Join(values, "\n\n")
+	}
+	var out strings.Builder
+	for i, v := range values {
+		if i > 0 {
+			if d.separator[i] != "" {
+				out.WriteString(d.separator[i])
+			} else if target == "en" {
+				out.WriteByte(' ')
+			}
+		}
+		out.WriteString(restoreLayout(d.parts[i], v))
+	}
+	return out.String()
+}
+
+// 译文有时在标题后多插空行。非空行能一一对应时按原文还原，否则仅对齐段首。
+func restoreLayout(source, translated string) string {
+	src := strings.Split(source, "\n")
+	var lines []string
+	for _, line := range strings.Split(translated, "\n") {
+		if strings.TrimSpace(line) != "" {
+			lines = append(lines, line)
+		}
+	}
+	n := 0
+	for i, line := range src {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if n < len(lines) {
+			src[i] = indent(line) + strings.TrimLeft(lines[n], " \t")
+		}
+		n++
+	}
+	if n == len(lines) {
+		return strings.Join(src, "\n")
+	}
+	src, dst := paraRE.Split(source, -1), paraRE.Split(translated, -1)
+	if len(src) != len(dst) {
+		return translated
+	}
+	for i := range dst {
+		dst[i] = indent(src[i]) + strings.TrimLeft(dst[i], " \t")
+	}
+	return strings.Join(dst, "\n\n")
 }
 
 // 短文本串行；长文本从 2 路开始，自适应调节，最多 5 路。
@@ -504,7 +625,9 @@ func cacheDir() string {
 func cacheKey(model, target, custom string, layout bool, input string) string {
 	p := "default"
 	if layout {
-		p = "layout"
+		p = "layout-v2"
+	} else if isManual(input) {
+		p = "manual-v2"
 	}
 	data := strings.Join([]string{cacheVersion, model, target, p, custom, input}, "\x00")
 	h := sha256.Sum256([]byte(data))
@@ -671,7 +794,9 @@ func runDTR(args []string) error {
 		}
 	}
 	tr := newTranslator(conf)
-	parts := chunks(text, chunkLimit)
+	doc := prepareDocument(text, chunkLimit, *layout)
+	parts := doc.parts
+	tr.manual = isManual(text)
 	initial := workerCount(len(parts), *requestedWorkers)
 	if len(parts) > 10 {
 		mode := "固定"
@@ -691,7 +816,7 @@ func runDTR(args []string) error {
 	if err != nil {
 		return err
 	}
-	result := strings.Join(translated, "\n\n") + "\n"
+	result := doc.join(translated, tgt) + "\n"
 	if _, err := io.WriteString(os.Stdout, result); err != nil {
 		return err
 	}
@@ -738,7 +863,9 @@ func runAPI(args []string) error {
 	}
 	layout := len(args) > 3 && args[3] == "layout"
 	tr := newTranslator(conf)
-	parts := chunks(input, chunkLimit)
+	doc := prepareDocument(input, chunkLimit, layout)
+	parts := doc.parts
+	tr.manual = isManual(input)
 	translated, offlineUsed, err := translateParts(context.Background(), tr, parts, target, custom, layout, engine, 0, nil)
 	if err != nil {
 		return err
@@ -746,7 +873,7 @@ func runAPI(args []string) error {
 	if offlineUsed {
 		fmt.Fprintln(os.Stderr, "[已使用离线词典；结果未缓存]")
 	}
-	_, err = fmt.Fprintln(os.Stdout, strings.Join(translated, "\n\n"))
+	_, err = fmt.Fprintln(os.Stdout, doc.join(translated, target))
 	return err
 }
 

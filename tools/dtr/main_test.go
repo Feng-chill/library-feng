@@ -17,7 +17,7 @@ import (
 
 func TestChunksEnforceLimit(t *testing.T) {
 	input := strings.Repeat("A", 2500) + "\n\n" + strings.Repeat("B", 400)
-	parts := chunks(input, 1200)
+	parts := prepareDocument(input, 1200, false).parts
 	if len(parts) < 3 {
 		t.Fatalf("got %d parts", len(parts))
 	}
@@ -180,5 +180,35 @@ func TestTranslatePartsFailureReturnsNoPartialResult(t *testing.T) {
 	got, _, err := translateParts(context.Background(), tr, parts, "zh", "", false, "deepseek", 4, nil)
 	if err == nil || !strings.Contains(err.Error(), "第 4/12 块失败") || got != nil {
 		t.Fatalf("got=%v err=%v", got, err)
+	}
+}
+
+func TestManualReflow(t *testing.T) {
+	input := "DASH(1)    General Commands Manual    DASH(1)\n\nDESCRIPTION\n       This shell is not a clone (see ksh(1)).   Only fea‐\n       tures designated by POSIX are used here.\n\n             ENV=$HOME/.shinit; export ENV"
+	doc := prepareDocument(input, 1200, false)
+	if !strings.Contains(doc.parts[0], "Only features") {
+		t.Fatal(doc.parts)
+	}
+	got := doc.join([]string{"DASH(1)\n\n描述\n\n只使用 POSIX 指定的特性。\n\nENV=$HOME/.shinit; export ENV"}, "zh")
+	if !strings.HasSuffix(got, "\n\n             ENV=$HOME/.shinit; export ENV") {
+		t.Fatal(got)
+	}
+	if prepareDocument("Ordinary text\n\n"+input, 1200, false).formatted {
+		t.Fatal("misclassified ordinary text")
+	}
+}
+
+func TestLayoutBoundaries(t *testing.T) {
+	doc := prepareDocument("This is the first sentence. This is the second sentence.\n\nNext.", 40, true)
+	if len(doc.parts) != 2 || doc.parts[0] != "This is the first sentence." {
+		t.Fatal(doc.parts)
+	}
+	if got := doc.join([]string{"第一句。", "第二句。\n\n下段。"}, "zh"); got != "第一句。第二句。\n\n下段。" {
+		t.Fatal(got)
+	}
+	input := "    echo first command\n    echo second command"
+	code := prepareDocument(input, 30, true)
+	if got := code.join(code.parts, "en"); got != input {
+		t.Fatalf("%q", got)
 	}
 }
