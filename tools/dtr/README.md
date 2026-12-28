@@ -27,17 +27,20 @@ cat notes.txt | dtr --to zh
 dtr --to en notes.zh.txt
 dtr --layout --to zh manual.txt
 man nc | dtr -m '术语保持英文'
+dtr --workers 4 large.txt
 manz nc
 manz -u nc
 ```
 
 选中英文后按 **Super+T**，工具读取 Wayland PRIMARY 选区并译成中文。它不会悄悄翻译旧剪贴板；需要翻译复制的内容时可运行 `tr-sel --clipboard`。可用 `tr-sel --to en` 翻译成英文，`TR_SEL_STDOUT=1 tr-sel` 输出调试结果。超过 12000 字符的选区会明确报错，长文请使用 `dtr`。
 
-`dtr` 支持 `-u` / `--update`、`--no-cache`、`--clear-cache`、`--layout`、`-m` / `--message`、`--to zh|en|auto`、`--engine auto|deepseek|offline`。`stdout` 只输出完整译文；进度和错误走 `stderr`。任何一块失败时返回非零状态，不输出半成品。
+`dtr` 支持 `-u` / `--update`、`--no-cache`、`--clear-cache`、`--layout`、`-m` / `--message`、`--to zh|en|auto`、`--engine auto|deepseek|offline`、`--workers 0..16`。`stdout` 只输出完整译文；进度和错误走 `stderr`。任何一块失败时返回非零状态，不输出半成品。
 
 ## 在线、离线与排版
 
 普通翻译使用简洁提示词与温度 1.3；`--layout` 使用技术文档排版提示词与温度 1.0；`-m` 会在所选提示词后追加自定义指令。请求显式关闭思考模式，使温度参数生效。请求超时 60 秒，对暂时网络错误、限流及服务端错误最多重试两次。长段落会继续切分。
+
+分块不超过 10 块时默认串行；超过 10 块时从 2 路并发开始，根据成功完成的请求逐步增加，最多 5 路。遇到 HTTP 429 或 503 时并发减半并短暂暂停派发新请求。`--workers N` 可指定 1–16 路固定并发；`--workers 0` 恢复自适应（默认）。结果始终按原文顺序输出；分块数少于指定并发数时，以分块数为上限。固定并发不自动收缩，请谨慎调高。
 
 默认引擎优先 DeepSeek。若失败，会尝试 `sdcv` + ECDICT；离线词典只支持英译中、不超过 4 个词和 80 字符的单词或短语。**离线译文不写入缓存**。超出范围时会同时报告在线错误和离线词典限制。配置 `ENGINE=offline` 可以让 Super+T 只用词典。
 

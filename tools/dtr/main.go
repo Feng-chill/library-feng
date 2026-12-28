@@ -90,9 +90,10 @@ func loadConfig() (config, error) {
 }
 
 type translator struct {
-	conf     config
-	client   *http.Client
-	endpoint string
+	conf       config
+	client     *http.Client
+	endpoint   string
+	onThrottle func()
 }
 
 func newTranslator(c config) *translator {
@@ -210,6 +211,9 @@ func (t *translator) request(ctx context.Context, input, target, custom string, 
 				he.RetryAfter = time.Duration(sec) * time.Second
 			}
 			last = he
+			if (res.StatusCode == 429 || res.StatusCode == 503) && t.onThrottle != nil {
+				t.onThrottle()
+			}
 			if res.StatusCode != 408 && res.StatusCode != 429 && res.StatusCode < 500 {
 				return "", he
 			}
@@ -355,6 +359,136 @@ func chunks(s string, limit int) []string {
 	return result
 }
 
+// 短文本串行；长文本从 2 路开始，自适应调节，最多 5 路。
+func workerCount(total, requested int) int {
+	if total < 1 {
+		return 0
+	}
+	workers := 1
+	if requested > 0 {
+		workers = requested
+	} else if total > 10 {
+		workers = 2
+	}
+	if workers > total {
+		workers = total
+	}
+	return workers
+}
+
+type partResult struct {
+	index  int
+	value  string
+	source string
+	err    error
+}
+
+func translateParts(ctx context.Context, tr *translator, parts []string, target, custom string, layout bool, engine string, requested int, progress func(int, int)) ([]string, bool, error) {
+	if len(parts) == 0 {
+		return nil, false, nil
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan partResult, len(parts))
+	limit := workerCount(len(parts), requested)
+	adaptive := requested == 0 && len(parts) > 10
+	maxLimit := limit
+	if adaptive {
+		maxLimit = min(5, len(parts))
+	}
+	throttles := make(chan struct{}, 1)
+	if adaptive {
+		tr.onThrottle = func() {
+			select {
+			case throttles <- struct{}{}:
+			default:
+			}
+		}
+		defer func() { tr.onThrottle = nil }()
+	}
+	translated := make([]string, len(parts))
+	next, active, completed := 0, 0, 0
+	successWindow := 0
+	var cooldownUntil, lastThrottle time.Time
+	var offlineUsed, failed bool
+	var firstErr error
+	parentDone := ctx.Done()
+	for active > 0 || (!failed && next < len(parts)) {
+		if !failed && !time.Now().Before(cooldownUntil) {
+			for next < len(parts) && active < limit {
+				index := next
+				next++
+				active++
+				go func() {
+					value, source, err := tr.translate(workCtx, parts[index], target, custom, layout, engine)
+					results <- partResult{index: index, value: value, source: source, err: err}
+				}()
+			}
+		}
+		if failed {
+			result := <-results
+			active--
+			if result.err != nil && (firstErr == nil || errors.Is(firstErr, context.Canceled) && !errors.Is(result.err, context.Canceled)) {
+				firstErr = fmt.Errorf("第 %d/%d 块失败: %w", result.index+1, len(parts), result.err)
+			}
+			continue
+		}
+		var cooldown <-chan time.Time
+		if time.Now().Before(cooldownUntil) {
+			cooldown = time.After(time.Until(cooldownUntil))
+		}
+		var result partResult
+		select {
+		case <-parentDone:
+			failed = true
+			firstErr = ctx.Err()
+			cancel()
+			parentDone = nil
+			continue
+		case <-throttles:
+			if adaptive && time.Since(lastThrottle) > 2*time.Second {
+				limit = max(1, limit/2)
+				successWindow = 0
+				lastThrottle = time.Now()
+				cooldownUntil = lastThrottle.Add(2 * time.Second)
+			}
+			continue
+		case <-cooldown:
+			continue
+		case result = <-results:
+		}
+		active--
+		if result.err != nil {
+			failed = true
+			firstErr = fmt.Errorf("第 %d/%d 块失败: %w", result.index+1, len(parts), result.err)
+			cancel()
+			continue
+		}
+		translated[result.index] = result.value
+		if result.source == "offline" {
+			offlineUsed = true
+		}
+		completed++
+		if progress != nil {
+			progress(completed, len(parts))
+		}
+		if adaptive && !time.Now().Before(cooldownUntil) && limit < maxLimit {
+			successWindow++
+			if successWindow >= limit {
+				limit++
+				successWindow = 0
+			}
+		}
+	}
+	if firstErr != nil {
+		return nil, false, firstErr
+	}
+	if completed != len(parts) {
+		return nil, false, fmt.Errorf("翻译提前结束: 完成 %d/%d 块", completed, len(parts))
+	}
+	return translated, offlineUsed, nil
+}
+
 type cacheMeta struct {
 	Created string `json:"created"`
 	Updated string `json:"updated"`
@@ -454,7 +588,7 @@ func runDTR(args []string) error {
 		a := args[i]
 		if strings.HasPrefix(a, "-") {
 			options = append(options, a)
-			if a == "-m" || a == "--message" || a == "--to" || a == "--engine" {
+			if a == "-m" || a == "--message" || a == "--to" || a == "--engine" || a == "--workers" {
 				i++
 				if i >= len(args) {
 					return fmt.Errorf("%s 缺少参数", a)
@@ -479,6 +613,7 @@ func runDTR(args []string) error {
 	fs.StringVar(custom, "message", "", "自定义提示词")
 	target := fs.String("to", "auto", "目标语言: zh、en 或 auto")
 	engine := fs.String("engine", "auto", "翻译引擎: auto、deepseek 或 offline")
+	requestedWorkers := fs.Int("workers", 0, "并发数: 0=自适应，1-16=固定")
 	if err := fs.Parse(append(options, files...)); err != nil {
 		return err
 	}
@@ -494,6 +629,9 @@ func runDTR(args []string) error {
 	}
 	if *engine != "auto" && *engine != "deepseek" && *engine != "offline" {
 		return errors.New("--engine 只支持 auto、deepseek、offline")
+	}
+	if *requestedWorkers < 0 || *requestedWorkers > 16 {
+		return errors.New("--workers 只支持 0-16（0 为自适应）")
 	}
 	var input []byte
 	var err error
@@ -534,26 +672,24 @@ func runDTR(args []string) error {
 	}
 	tr := newTranslator(conf)
 	parts := chunks(text, chunkLimit)
-	var translated []string
-	offlineUsed := false
-	for i, part := range parts {
-		if len(parts) > 1 {
-			fmt.Fprintf(os.Stderr, "\r翻译中 %d/%d ...", i+1, len(parts))
+	initial := workerCount(len(parts), *requestedWorkers)
+	if len(parts) > 10 {
+		mode := "固定"
+		if *requestedWorkers == 0 {
+			mode = "自适应，最多 5"
 		}
-		value, source, err := tr.translate(context.Background(), part, tgt, *custom, *layout, *engine)
-		if err != nil {
-			if len(parts) > 1 {
-				fmt.Fprintln(os.Stderr)
-			}
-			return fmt.Errorf("第 %d/%d 块失败: %w", i+1, len(parts), err)
-		}
-		if source == "offline" {
-			offlineUsed = true
-		}
-		translated = append(translated, value)
+		fmt.Fprintf(os.Stderr, "[分块 %d · 初始并发 %d · %s]\n", len(parts), initial, mode)
 	}
+	var progress func(int, int)
+	if len(parts) > 1 {
+		progress = func(done, total int) { fmt.Fprintf(os.Stderr, "\r翻译中 %d/%d ...", done, total) }
+	}
+	translated, offlineUsed, err := translateParts(context.Background(), tr, parts, tgt, *custom, *layout, *engine, *requestedWorkers, progress)
 	if len(parts) > 1 {
 		fmt.Fprintln(os.Stderr)
+	}
+	if err != nil {
+		return err
 	}
 	result := strings.Join(translated, "\n\n") + "\n"
 	if _, err := io.WriteString(os.Stdout, result); err != nil {
@@ -603,17 +739,9 @@ func runAPI(args []string) error {
 	layout := len(args) > 3 && args[3] == "layout"
 	tr := newTranslator(conf)
 	parts := chunks(input, chunkLimit)
-	var translated []string
-	offlineUsed := false
-	for i, part := range parts {
-		value, source, err := tr.translate(context.Background(), part, target, custom, layout, engine)
-		if err != nil {
-			return fmt.Errorf("第 %d/%d 块失败: %w", i+1, len(parts), err)
-		}
-		if source == "offline" {
-			offlineUsed = true
-		}
-		translated = append(translated, value)
+	translated, offlineUsed, err := translateParts(context.Background(), tr, parts, target, custom, layout, engine, 0, nil)
+	if err != nil {
+		return err
 	}
 	if offlineUsed {
 		fmt.Fprintln(os.Stderr, "[已使用离线词典；结果未缓存]")
