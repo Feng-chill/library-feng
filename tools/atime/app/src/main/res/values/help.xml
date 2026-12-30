@@ -1,0 +1,40 @@
+<resources>
+<string-array name="help">
+    <item>01  /  Navigation</item>
+    <item>Choose 1d, 7d or 30d for a rolling period ending on the selected date. Swipe horizontally to move one period. Tap the date to return to today. Hold the date to open the calendar. Use ‹ › for months and « » for years. Pick a date or tap Today. Tap ↻ to refresh. The bottom clock shows the last update.</item>
+    <item>02  /  Screen</item>
+    <item>The device total counts interactive screen time, including the lock screen. Each column covers one hour in 1d or one day in 7d and 30d. Tap a column to see the duration to the second. Drag from it to inspect nearby columns. Tap it again to clear the selection. A dash marks a missing day or a future hour. Partial means that some history may be missing.</item>
+    <item>03  /  Applications</item>
+    <item>Scroll the list. Bars are relative to the top app. Percentages use the device total. Tap an app for sessions and individual exports. In a longer period the second column is the start time.</item>
+    <item>04  /  Timing</item>
+    <item>App time estimates visibility on an unlocked, interactive screen from Android activity events. Simultaneous windows count separately. Overlapping activities of one app count once. Android cannot report exact pixel coverage. Missing events and manufacturer behavior can affect totals.</item>
+    <item>05  /  History</item>
+    <item>Grant usage access. Android schedules a local update roughly every six hours. Opening atime also catches up. No automatic deletion. Force stops, battery restrictions or revoked access may leave gaps after system events expire.</item>
+    <item>06  /  Export</item>
+    <item>Set the start and end dates, then select CSV or JSONL. One row per app per day. Times use milliseconds internally. CSV includes whole seconds. JSONL contains a stable source ID for import.</item>
+    <item>07  /  Backup</item>
+    <item>SQLite includes all local history and raw events. Daily backup updates a file you choose on the first successful collection of the day. Keep separate copies before uninstalling. Restore only trusted atime files. Existing days are preserved. No network permission.</item>
+    <item>08  /  Credits</item>
+    <item>© 2026 Feng-chill. Interface inspired by btop. Independent Android implementation. Source available for noncommercial use under PolyForm Noncommercial 1.0.0.</item>
+</string-array>
+<string-array name="faq">
+    <item>Will atime keep saving daily records if I swipe it away?</item>
+    <item>Usually, yes. atime requests an update every six hours and catches up when opened. Battery restrictions can delay updates. Saved history has no expiry date. If you use Force stop in system settings, open atime again to resume updates.</item>
+    <item>How does atime measure time in each app?</item>
+    <item>atime uses Android resume, pause and stop events to estimate when an app is visible. It counts only the time when the screen is interactive and unlocked. Overlapping windows of the same app count once.</item>
+    <item>Which permissions do I need?</item>
+    <item>Enable usage access. If updates often run late, allow background activity for atime in the battery settings. You can leave accessibility services, notifications and wireless debugging off.</item>
+    <item>Why can percentages exceed 100% in split screen?</item>
+    <item>If two apps are visible together for ten minutes, each gets ten minutes. The device total increases by ten minutes. When Android reports that an app has stopped displaying, its timer stops.</item>
+    <item>Does music count while the phone is locked?</item>
+    <item>Playback while locked adds no screen time to the music app. Waking the lock screen to check the time does count toward the device total while the screen is interactive.</item>
+    <item>Why do the numbers differ from the system dashboard?</item>
+    <item>The system may count or round time differently. Android events cannot show exactly how much of a window is covered, and events may be missing. Tap an app to check the times of individual sessions.</item>
+    <item>What does “partial” mean?</item>
+    <item>Some records in this period may be missing. Android keeps detailed events for only a few days. Older events can expire before installation or while collection is disabled. A blank column may be a gap in the data.</item>
+    <item>How do I keep my history when switching phones or reinstalling?</item>
+    <item>Choose backup in settings and save the .db file somewhere safe. After installation, select restore. Only missing dates are added. Existing dates stay intact. CSV and JSONL are for analysis and cannot restore full history.</item>
+    <item>Does atime upload my activity?</item>
+    <item>atime has no network permission. Records stay on your phone. Exports and backups are unencrypted. If you choose a cloud folder, its provider may sync those files.</item>
+</string-array>
+</resources>

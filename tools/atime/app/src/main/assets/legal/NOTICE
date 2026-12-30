@@ -1,0 +1,15 @@
+atime | https://github.com/Feng-chill/library-feng/tree/main/tools/atime
+
+Required Notice: Copyright (c) 2026 Feng-chill (https://github.com/Feng-chill)
+PolyForm Noncommercial License 1.0.0
+https://polyformproject.org/licenses/noncommercial/1.0.0
+
+The terminal dashboard was inspired by btop, by aristocratos and contributors.
+https://github.com/aristocratos/btop
+atime is an independent Android project.
+
+The atime license covers original atime code and assets only.
+The APK includes portions of the Kotlin standard library, Copyright JetBrains s.r.o.
+Kotlin is licensed under Apache License 2.0 (see Apache-2.0.txt).
+The Gradle wrapper in the source distribution is licensed separately under
+Apache License 2.0. Gradle is a build tool and is not included in the APK.
