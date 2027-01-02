@@ -774,45 +774,74 @@ func runDTR(args []string) error {
 	if tgt == "auto" {
 		tgt = targetLanguage(text)
 	}
-	key := cacheKey(conf.Model, tgt, *custom, *layout, text)
-	if !*noCache && !*update && *engine != "offline" {
-		if hit, meta, ok := cacheRead(key); ok {
+	return newTranslator(conf).run(text, translationOptions{
+		target: tgt, custom: *custom, layout: *layout, engine: *engine,
+		noCache: *noCache, update: *update, workers: *requestedWorkers, progress: true,
+	}, os.Stdout)
+}
+
+type translationOptions struct {
+	target, custom, engine            string
+	layout, noCache, update, progress bool
+	workers                           int
+}
+
+// 终端管道常带行尾换行，Wayland 选区通常没有。新结果统一使用去掉
+// 末尾换行的键，读取时兼容旧键，不迁移或改写已有文件。
+func (tr *translator) run(text string, opt translationOptions, out io.Writer) error {
+	keyFor := func(input string) string {
+		return cacheKey(tr.conf.Model, opt.target, opt.custom, opt.layout, input)
+	}
+	base := strings.TrimRight(text, "\r\n")
+	key := keyFor(base)
+	if !opt.noCache && !opt.update {
+		hit, meta, ok := cacheRead(key)
+		// 常规管道以外的旧输入也保留原样查找，例如末尾有多个换行的文件。
+		if suffix := text[len(base):]; !ok && suffix != "" && suffix != "\n" && suffix != "\r\n" {
+			hit, meta, ok = cacheRead(keyFor(text))
+		}
+		if !ok {
+			hit, meta, ok = cacheRead(keyFor(base + "\n"))
+		}
+		if !ok {
+			hit, meta, ok = cacheRead(keyFor(base + "\r\n"))
+		}
+		if ok {
 			fmt.Fprintf(os.Stderr, "[缓存命中 · 译于 %s]\n", meta.Updated)
-			_, err := io.WriteString(os.Stdout, hit)
+			_, err := io.WriteString(out, hit)
 			return err
 		}
 	}
-	tr := newTranslator(conf)
-	doc := prepareDocument(text, chunkLimit, *layout)
+	doc := prepareDocument(text, chunkLimit, opt.layout)
 	parts := doc.parts
 	tr.manual = isManual(text)
-	initial := workerCount(len(parts), *requestedWorkers)
-	if len(parts) > 10 {
+	initial := workerCount(len(parts), opt.workers)
+	if opt.progress && len(parts) > 10 {
 		mode := "固定"
-		if *requestedWorkers == 0 {
+		if opt.workers == 0 {
 			mode = "自适应，最多 5"
 		}
 		fmt.Fprintf(os.Stderr, "[分块 %d · 初始并发 %d · %s]\n", len(parts), initial, mode)
 	}
 	var progress func(int, int)
-	if len(parts) > 1 {
+	if opt.progress && len(parts) > 1 {
 		progress = func(done, total int) { fmt.Fprintf(os.Stderr, "\r翻译中 %d/%d ...", done, total) }
 	}
-	translated, offlineUsed, err := translateParts(context.Background(), tr, parts, tgt, *custom, *layout, *engine, *requestedWorkers, progress)
-	if len(parts) > 1 {
+	translated, offlineUsed, err := translateParts(context.Background(), tr, parts, opt.target, opt.custom, opt.layout, opt.engine, opt.workers, progress)
+	if progress != nil {
 		fmt.Fprintln(os.Stderr)
 	}
 	if err != nil {
 		return err
 	}
-	result := doc.join(translated, tgt) + "\n"
-	if _, err := io.WriteString(os.Stdout, result); err != nil {
+	result := doc.join(translated, opt.target) + "\n"
+	if _, err := io.WriteString(out, result); err != nil {
 		return err
 	}
 	if offlineUsed {
 		fmt.Fprintln(os.Stderr, "[已使用离线翻译；结果未缓存]")
 	}
-	if !*noCache && !offlineUsed && *engine != "offline" {
+	if !opt.noCache && !offlineUsed && opt.engine != "offline" {
 		if err := cacheWrite(key, result); err != nil {
 			fmt.Fprintf(os.Stderr, "[缓存写入失败: %v]\n", err)
 		}
@@ -835,7 +864,7 @@ func runAPI(args []string) error {
 	if err != nil {
 		return err
 	}
-	input := strings.TrimSpace(string(data))
+	input := strings.TrimSpace(cleanMan(string(data)))
 	if input == "" {
 		return nil
 	}
@@ -851,19 +880,9 @@ func runAPI(args []string) error {
 		custom = args[2]
 	}
 	layout := len(args) > 3 && args[3] == "layout"
-	tr := newTranslator(conf)
-	doc := prepareDocument(input, chunkLimit, layout)
-	parts := doc.parts
-	tr.manual = isManual(input)
-	translated, offlineUsed, err := translateParts(context.Background(), tr, parts, target, custom, layout, engine, 0, nil)
-	if err != nil {
-		return err
-	}
-	if offlineUsed {
-		fmt.Fprintln(os.Stderr, "[已使用离线翻译；结果未缓存]")
-	}
-	_, err = fmt.Fprintln(os.Stdout, doc.join(translated, target))
-	return err
+	return newTranslator(conf).run(input, translationOptions{
+		target: target, custom: custom, layout: layout, engine: engine,
+	}, os.Stdout)
 }
 
 func main() {

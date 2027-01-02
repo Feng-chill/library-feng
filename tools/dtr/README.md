@@ -14,7 +14,7 @@ git clone --depth 1 https://github.com/Feng-chill/library-feng.git
 cd library-feng/tools/dtr
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
-printf 'Apple!\n' | dtr --engine offline
+printf 'Apple!\n' | dtr --engine offline --no-cache
 ```
 
 看到“苹果”就说明词典可用。首次安装会从 [ECDICT 发行页](https://github.com/skywind3000/ECDICT/releases/tag/1.0.28) 下载词典，已有词典会复用。脚本把程序装到 `~/.local/bin/`，在当前 GNOME 会话注册 Super+T，重新打开 Zsh 后即可使用 `manz`。参见 [词典许可证](ECDICT-LICENSE)。
@@ -26,7 +26,7 @@ printf 'Apple!\n' | dtr --engine offline
 ```bash
 sudo apt install python3-venv
 ./install-offline.sh
-printf 'I am reading a book.\n' | dtr --engine offline
+printf 'I am reading a book.\n' | dtr --engine offline --no-cache
 ```
 
 这条命令应输出“我在读一本书”。安装一次后，`dtr` 和 Super+T 都能在断网时翻译英文句子，无需 API 密钥或后台服务。
@@ -80,9 +80,19 @@ manz -u nc
 
 ## 缓存与配置
 
-`dtr` 默认会先查已有的在线译文，断网时也可以命中。强制离线模式（`--engine offline`）和 Super+T 均跳过缓存读写。**离线翻译不会新增或覆盖缓存**，即使使用 `-u` 也一样。
+`dtr` 和 **Super+T** 共用在线译文缓存。两者都会先查缓存，包括 `dtr --engine offline` 和配置了 `ENGINE=offline` 的 Super+T。命中时直接返回译文并显示缓存时间，无需联网。未命中时，强制离线模式只用词典或本地模型。
 
-`dtr` 将 DeepSeek 成功译文保存在 `~/.cache/dtr/`。键包含原文、目标语言、模型、提示词版本、排版模式和 `-m` 内容。`-u` 强制刷新，`--no-cache` 跳过读写，`--clear-cache` 清空。失败和离线结果不写入。
+**只有所有分块都在线翻译成功时才保存译文。** 只要有一块用了离线翻译，整篇就不会新增或覆盖缓存。Super+T 也会保存成功的在线译文，旧版本未保存的划词结果无法补回。
+
+缓存目录默认为 `~/.cache/dtr/`，设置了 `XDG_CACHE_HOME` 时使用其下的 `dtr/`。缓存按原文、目标语言、模型、提示词版本、排版模式和 `-m` 内容区分。选区与管道输入可以复用相同译文，兼容旧缓存中常见的 LF、CRLF 行尾。
+
+| 命令 | 行为 |
+| --- | --- |
+| `dtr --engine offline` | 先查已有在线译文，未命中时离线翻译 |
+| `dtr --engine offline --no-cache` | 直接使用本地词典或模型，跳过缓存读写 |
+| `dtr -u` | 跳过读取，只有全部在线翻译成功时才更新缓存 |
+| `dtr --no-cache` | 跳过缓存读写，仍可在线翻译 |
+| `dtr --clear-cache` | 清空两个入口共享的译文缓存 |
 
 配置在 `~/.config/tr-sel/config`，权限建议为 600。**不要提交真实密钥。**
 
