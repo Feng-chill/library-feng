@@ -59,13 +59,50 @@ sudo apt install python3 build-essential cmake git libssl-dev
 
 </details>
 
-模型、脚本和服务路径保存在 `~/.local/share/tr-sel/offline/hy-mt/`。首次使用时按需启动 CPU 推理服务，只通过当前用户目录下的 Unix 套接字通信，不监听 TCP 端口。连续翻译会复用进程，空闲 5 分钟后卸载模型，下一次请求自动加载。离线长文建议使用 `dtr --engine offline --workers 1`。
-
 从 OPUS-MT 升级后无需 Python 虚拟环境。安装脚本保留旧文件，验证混元正常工作后可移除 `~/.local/share/tr-sel/offline/` 下旧版专用的 `translate-en_zh-1_9/`、`venv/` 和旧入口 `offline.py`。请保留 `hy-mt/`。
 
 ### 3. 按需启用在线翻译
 
 编辑 `~/.config/tr-sel/config`，填入 `DEEPSEEK_API_KEY`，保留 `ENGINE=auto`。安装脚本会保留已有配置。选中一段英文按 **Super+T**，或在终端里运行 `echo 'Hello world.' | dtr`。
+
+### 本地模型空闲时会怎样？
+
+模型、后端脚本和服务路径保存在 `~/.local/share/tr-sel/offline/hy-mt/`。安装时会试译一句。日常使用中，只有本地整句翻译需要启动专用的 `llama-server`。服务只通过用户目录下的 Unix 套接字通信，不监听 TCP 端口。连续翻译复用进程，长文建议使用 `dtr --engine offline --workers 1`。
+
+默认从最后一次本地推理结束起计时，两个时限从同一时刻算起。
+
+| 空闲时间 | 服务状态 | 下一次离线整句翻译 |
+| --- | --- | --- |
+| 不到 2 分钟 | 模型留在内存中 | 直接推理 |
+| 满 2 分钟 | 卸载权重和推理缓存，保留服务进程 | 重新加载模型 |
+| 满 20 分钟 | 退出 dtr 专用服务 | 自动启动服务并加载模型 |
+
+新一次本地推理会重新计时。**在线翻译成功、命中译文缓存、ECDICT 查到词条均不会唤醒模型或刷新计时。** 即使已联网，DeepSeek 超时或报错也可能触发自动回退。使用 `dtr --engine deepseek` 或为 Super+T 设置 `ENGINE=deepseek` 可以关闭自动回退。
+
+[llama.cpp 的空闲休眠](https://github.com/ggml-org/llama.cpp/blob/adb55e5148dc93bcdca7212a2d1df3ccc422959a/tools/server/README.md#sleeping-on-idle) 会保留监听进程、运行时和动态库。休眠后仍可看到进程的常驻内存（RSS），其中包含共享页。完全退出后，该进程的内存随之释放。两个动作都保留磁盘上的模型、词典和译文缓存。
+
+#### 自定义两个时限
+
+在 `tools/dtr` 目录重新运行安装脚本，参数单位为秒。校验通过的本地模型可以复用。脚本保存设置并重启 dtr 专用服务以应用新参数。后续省略的参数沿用上次设置。
+
+```bash
+# 空闲 2 分钟卸载，满 20 分钟退出（默认值）
+./install-offline.sh --unload-after 120 --exit-after 1200
+
+# 空闲 1 分钟卸载，满 5 分钟退出
+./install-offline.sh --unload-after 60 --exit-after 300
+
+# 保留服务进程，仅自动卸载模型
+./install-offline.sh --exit-after 0
+```
+
+`--unload-after` 必须为正整数，`--exit-after` 必须为 0 或不小于卸载时间。自动退出使用 Linux 用户会话的 systemd 定时器，无需开机启动或额外常驻监控进程。没有可用的用户级 systemd 时，翻译和模型卸载仍可用，自动退出无法保证。定时器只会停止通过套接字、用户、程序和模型路径校验的 dtr 专用服务。
+
+```bash
+# 查看本机设置（依次为卸载和退出秒数）以及下一次退出时间
+cat ~/.local/share/tr-sel/offline/hy-mt/idle.conf
+systemctl --user list-timers --all dtr-hy-idle.timer
+```
 
 ## 使用
 

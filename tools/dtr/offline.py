@@ -5,7 +5,9 @@ import http.client
 import json
 import os
 import re
+import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -16,6 +18,17 @@ HY = Path(__file__).resolve().parent
 MODEL = HY / "Hy-MT2-1.8B-Q6_K.gguf"
 SERVER_PATH = HY / "server.path"
 SOCK = HY / "llama.sock"
+TIMER = "dtr-hy-idle.timer"
+
+
+def idle_settings():
+    config = HY / "idle.conf"
+    if not config.exists():
+        return 120, 1200
+    unload, stop = map(int, config.read_text().split())
+    if unload < 1 or (stop != 0 and stop < unload):
+        raise ValueError("退出时间需为 0 或不小于卸载时间")
+    return unload, stop
 
 
 class LocalHTTP(http.client.HTTPConnection):
@@ -46,7 +59,7 @@ def request(route, body=None, timeout=38):
         conn.close()
 
 
-def ensure_server():
+def ensure_server(unload):
     if not MODEL.is_file() or not SERVER_PATH.is_file():
         raise RuntimeError("缺少模型或 llama-server 配置，请重新运行 install-offline.sh")
     server = Path(SERVER_PATH.read_text().strip())
@@ -92,7 +105,7 @@ def ensure_server():
                             "--cache-ram",
                             "0",
                             "--sleep-idle-seconds",
-                            "300",
+                            str(unload),
                             "--log-disable",
                         ],
                         start_new_session=True,
@@ -240,8 +253,93 @@ def translate_line(line, manual):
     return lead + result
 
 
+def arm_timer():
+    # The timer is dormant until the local model is actually used. A new
+    # request finishing while an older timer fires must win over that timer.
+    with (HY / "start.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        (HY / "last-request").write_text(str(time.monotonic()))
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "restart", TIMER],
+                check=True,
+                timeout=3,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            # Translation and llama.cpp's own idle unload work without systemd.
+            return False
+        return True
+
+
+def stop_server(*, idle_only):
+    # Readers hold this lock throughout inference, including startup and
+    # timer reset. Never stop a server with an active translation.
+    with (HY / "in-use.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if idle_only:
+                return
+            raise RuntimeError("有离线翻译正在进行，请稍后重试") from None
+        if idle_only:
+            _, delay = idle_settings()
+            if not delay or time.monotonic() - float((HY / "last-request").read_text()) < delay:
+                return
+        try:
+            stop_socket_owner()
+        except (ConnectionRefusedError, FileNotFoundError, ProcessLookupError):
+            pass  # No running service.
+
+
+def stop_socket_owner():
+    # Match the owner of this specific Unix socket, not all llama-server jobs.
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(2)
+        client.connect(str(SOCK))
+        pid, uid, _ = struct.unpack(
+            "3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        )
+    if pid <= 1 or uid != os.getuid():
+        raise RuntimeError("无法确认本地翻译服务的进程身份")
+    fd = os.pidfd_open(pid)
+    try:
+        proc = Path("/proc") / str(pid)
+        args = (proc / "cmdline").read_bytes().decode().split("\0")
+        expected = {("--host", str(SOCK)), ("-m", str(MODEL))}
+        server = Path(SERVER_PATH.read_text().strip()).resolve()
+        pairs = zip(args, args[1:])  # noqa: RUF007 - support Python 3.9
+        if (proc / "exe").resolve() != server or not expected.issubset(pairs):
+            raise RuntimeError("当前进程与 dtr 服务配置不匹配，已跳过停止操作")
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        for _ in range(100):
+            if not (proc / "exe").exists():
+                if SOCK.is_socket():
+                    SOCK.unlink()
+                return
+            time.sleep(0.05)
+        raise RuntimeError("本地翻译服务未在 5 秒内退出")
+    finally:
+        os.close(fd)
+
+
 def translate(text):
-    ensure_server()
+    with (HY / "in-use.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        unload, stop = idle_settings()
+        if stop:
+            arm_timer()  # Also cover callers killed by an external timeout.
+        try:
+            ensure_server(unload)
+            return translate_lines(text)
+        finally:
+            if stop:
+                arm_timer()
+
+
+def translate_lines(text):
     lines = text.split("\n")
     manual = any(x.strip() in HEADINGS for x in lines) or bool(re.match(r"^\S+\(\d\)\s+", text))
     syntax = False
@@ -260,7 +358,10 @@ def translate(text):
 
 if __name__ == "__main__":
     try:
-        print(translate(sys.stdin.read()))
+        if sys.argv[1:] in (["--stop"], ["--stop-idle"]):
+            stop_server(idle_only=sys.argv[1] == "--stop-idle")
+        else:
+            print(translate(sys.stdin.read()))
     except (
         OSError,
         RuntimeError,
