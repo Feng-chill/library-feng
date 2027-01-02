@@ -57,7 +57,7 @@ func TestRequestModeTemperatureAndRetry(t *testing.T) {
 	tr := newTranslator(config{Key: "test-key", Model: defaultModel})
 	tr.client = server.Client()
 	tr.endpoint = server.URL
-	got, err := tr.request(context.Background(), "hello", "zh", "", false)
+	got, err := tr.request(context.Background(), "hello", "zh", "", false, false)
 	if err != nil || got != "你好" || calls != 2 {
 		t.Fatalf("got=%q err=%v calls=%d", got, err, calls)
 	}
@@ -73,7 +73,7 @@ func TestAuthErrorDoesNotRetry(t *testing.T) {
 	tr := newTranslator(config{Key: "test-key", Model: defaultModel})
 	tr.client = server.Client()
 	tr.endpoint = server.URL
-	_, err := tr.request(context.Background(), "hello", "zh", "", false)
+	_, err := tr.request(context.Background(), "hello", "zh", "", false, false)
 	if err == nil || calls != 1 {
 		t.Fatalf("err=%v calls=%d", err, calls)
 	}
@@ -82,7 +82,9 @@ func TestAuthErrorDoesNotRetry(t *testing.T) {
 func TestOfflineFallback(t *testing.T) {
 	dir := t.TempDir()
 	tool := filepath.Join(dir, "sdcv")
-	if err := os.WriteFile(tool, []byte("#!/bin/sh\nprintf 'interj. 你好\\n'\n"), 0755); err != nil {
+	if err := os.WriteFile(tool, []byte(`#!/bin/sh
+echo '[{"word":"hello","definition":"interj. 你好"}]'
+`), 0755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))

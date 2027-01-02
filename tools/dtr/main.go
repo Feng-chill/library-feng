@@ -11,13 +11,14 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -90,15 +91,17 @@ func loadConfig() (config, error) {
 }
 
 type translator struct {
-	conf       config
-	client     *http.Client
-	endpoint   string
-	manual     bool
-	onThrottle func()
+	conf         config
+	client       *http.Client
+	endpoint     string
+	manual       bool
+	onThrottle   func()
+	disconnected atomic.Bool
 }
 
 func newTranslator(c config) *translator {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	transport.Proxy = nil // DeepSeek 国内端点直连，沿用现有行为。
 	return &translator{conf: c, client: &http.Client{Transport: transport, Timeout: 60 * time.Second}, endpoint: apiURL}
 }
@@ -150,9 +153,22 @@ type httpError struct {
 
 func (e *httpError) Error() string { return fmt.Sprintf("DeepSeek HTTP %d: %s", e.Status, e.Message) }
 
-func (t *translator) request(ctx context.Context, input, target, custom string, layout bool) (string, error) {
+func (t *translator) request(ctx context.Context, input, target, custom string, layout, fallback bool) (string, error) {
 	if t.conf.Key == "" {
 		return "", errors.New("未配置 DEEPSEEK_API_KEY")
+	}
+	if fallback {
+		if t.disconnected.Load() {
+			return "", errors.New("网络连接不可用")
+		}
+		// 给离线翻译留足时间，避免被划词入口的外层超时先终止。
+		budget := 60 * time.Second
+		if utf8.RuneCountInString(input) <= 120 {
+			budget = 12 * time.Second
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, budget)
+		defer cancel()
 	}
 	temperature := 1.3
 	if layout {
@@ -192,6 +208,11 @@ func (t *translator) request(ctx context.Context, input, target, custom string, 
 			last = err
 			if ctx.Err() != nil {
 				return "", ctx.Err()
+			}
+			var op *net.OpError
+			if fallback && errors.As(err, &op) && op.Op == "dial" {
+				t.disconnected.Store(true)
+				return "", err
 			}
 			continue
 		}
@@ -236,44 +257,12 @@ func (t *translator) request(ctx context.Context, input, target, custom string, 
 	return "", last
 }
 
-func offline(ctx context.Context, input, target, dictDir string) (string, error) {
-	if target != "zh" || strings.Contains(input, "\n") || len(strings.Fields(input)) > 4 || utf8.RuneCountInString(input) > 80 {
-		return "", errors.New("离线词典仅支持英译中的单词或短语")
-	}
-	args := []string{"-n", "-e"}
-	if dictDir != "" {
-		args = append(args, "--data-dir", dictDir)
-	}
-	args = append(args, strings.TrimSpace(input))
-	cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	output, err := exec.CommandContext(cmdCtx, "sdcv", args...).CombinedOutput()
-	if err != nil || len(bytes.TrimSpace(output)) == 0 {
-		args = append(args[:1], args[2:]...)
-		output, err = exec.CommandContext(cmdCtx, "sdcv", args...).CombinedOutput()
-	}
-	if err != nil {
-		return "", fmt.Errorf("离线词典调用失败: %w", err)
-	}
-	out := strings.TrimSpace(string(output))
-	if out == "" || strings.Contains(out, "没有发现和") || strings.Contains(out, "Nothing found similar") || strings.Contains(out, "No similar") {
-		return "", errors.New("离线词典未收录")
-	}
-	var lines []string
-	for _, line := range strings.Split(out, "\n") {
-		if !strings.HasPrefix(line, "Found ") && !strings.HasPrefix(line, "-->") && !strings.HasPrefix(line, "save to cache ") {
-			lines = append(lines, line)
-		}
-	}
-	return strings.TrimSpace(strings.Join(lines, "\n")), nil
-}
-
 func (t *translator) translate(ctx context.Context, input, target, custom string, layout bool, engine string) (result, source string, err error) {
 	if engine == "offline" {
 		result, err = offline(ctx, input, target, t.conf.DictDir)
 		return result, "offline", err
 	}
-	result, err = t.request(ctx, input, target, custom, layout)
+	result, err = t.request(ctx, input, target, custom, layout, engine == "auto" && target == "zh")
 	if err == nil {
 		return result, "deepseek", nil
 	}
@@ -821,7 +810,7 @@ func runDTR(args []string) error {
 		return err
 	}
 	if offlineUsed {
-		fmt.Fprintln(os.Stderr, "[已使用离线词典；结果未缓存]")
+		fmt.Fprintln(os.Stderr, "[已使用离线翻译；结果未缓存]")
 	}
 	if !*noCache && !offlineUsed && *engine != "offline" {
 		if err := cacheWrite(key, result); err != nil {
@@ -871,7 +860,7 @@ func runAPI(args []string) error {
 		return err
 	}
 	if offlineUsed {
-		fmt.Fprintln(os.Stderr, "[已使用离线词典；结果未缓存]")
+		fmt.Fprintln(os.Stderr, "[已使用离线翻译；结果未缓存]")
 	}
 	_, err = fmt.Fprintln(os.Stdout, doc.join(translated, target))
 	return err

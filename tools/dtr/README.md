@@ -1,28 +1,50 @@
 # dtr：划词与管道翻译
 
-这是一个适用于 Ubuntu / GNOME Wayland 的个人小工具。Go 程序负责 DeepSeek 请求、重试、缓存和离线词典回退；`tr-sel` 提供 Super+T 划词弹窗；`manz` 用于阅读翻译后的 man 页。源码不包含 API 密钥、词典数据或预编译发行包。
+在 Ubuntu / GNOME Wayland 下用 `dtr` 翻译管道和文件，用 **Super+T** 翻译选区，用 `manz` 阅读中文手册。在线翻译使用 DeepSeek。断网时可用 ECDICT 查单词和短语，也可选装本地英译中模型翻译整句。
 
-## 安装
+## 快速开始
 
-需要 Go 1.22+、`wl-clipboard`、`zenity`、`sdcv`、`bat`、`unzip` 和 `curl`。在 Ubuntu 上可先运行：
+### 1. 安装工具和离线词典
 
-```bash
-sudo apt install golang-go wl-clipboard zenity sdcv bat unzip curl
-```
-
-从仓库根目录执行：
+以下命令适用于 Ubuntu 24.04（Go 1.22+）。已克隆仓库时，直接进入 `tools/dtr` 运行 [安装脚本](install.sh)。
 
 ```bash
-cd tools/dtr
+sudo apt install git golang-go wl-clipboard zenity sdcv bat unzip curl
+git clone --depth 1 https://github.com/Feng-chill/library-feng.git
+cd library-feng/tools/dtr
 ./install.sh
+export PATH="$HOME/.local/bin:$PATH"
+printf 'Apple!\n' | dtr --engine offline
 ```
 
-安装脚本从源码构建程序，安装到 `~/.local/bin/`，并在词典不存在时从 [ECDICT 官方发行页](https://github.com/skywind3000/ECDICT/releases/tag/1.0.28)下载词典。它会备份旧入口，保留已有的 `~/.config/tr-sel/config`；新机器会创建 [config.example](config.example) 对应的配置，请填入 `DEEPSEEK_API_KEY`。当前 GNOME 会话会注册 Super+T。重新打开终端后，`manz` 生效。词典许可证见 [ECDICT-LICENSE](ECDICT-LICENSE)。
+看到“苹果”就说明词典可用。首次安装会从 [ECDICT 发行页](https://github.com/skywind3000/ECDICT/releases/tag/1.0.28) 下载词典，已有词典会复用。脚本把程序装到 `~/.local/bin/`，在当前 GNOME 会话注册 Super+T，重新打开 Zsh 后即可使用 `manz`。参见 [词典许可证](ECDICT-LICENSE)。
+
+### 2. 按需安装离线整句翻译
+
+只查单词可以跳过这一步。在同一目录执行 [模型安装脚本](install-offline.sh)。
+
+```bash
+sudo apt install python3-venv
+./install-offline.sh
+printf 'I am reading a book.\n' | dtr --engine offline
+```
+
+这条命令应输出“我在读一本书”。安装一次后，`dtr` 和 Super+T 都能在断网时翻译英文句子，无需 API 密钥或后台服务。
+
+脚本从 [Argos 模型索引列出的地址](https://github.com/argosopentech/argospm-index/blob/main/index.json) 下载英译中 1.9 模型并校验 SHA-256，用系统 Python 3.12 建立独立环境（优先使用已安装的 `uv`，否则使用 `venv` 和 `pip`）。模型和依赖安装在 `~/.local/share/tr-sel/offline/`，实测占用约 243–271 MiB，仓库不包含模型权重。原始 OPUS-MT 模型的署名及 CC BY 4.0 许可说明见该目录下的 `translate-en_zh-1_9/README.md`。
+
+已有模型包时可运行 `./install-offline.sh /path/to/translate-en_zh-1_9.argosmodel`。这会跳过模型下载，安装 Python 依赖仍可能需要联网。
+
+### 3. 按需启用在线翻译
+
+编辑 `~/.config/tr-sel/config`，填入 `DEEPSEEK_API_KEY`，保留 `ENGINE=auto`。安装脚本会保留已有配置。选中一段英文按 **Super+T**，或在终端里运行 `echo 'Hello world.' | dtr`。
 
 ## 使用
 
 ```bash
 printf 'Hello world.\n' | dtr
+printf 'Apple!\n' | dtr --engine offline
+printf 'I am reading a book.\n' | dtr --engine offline
 cat notes.txt | dtr --to zh
 dtr --to en notes.zh.txt
 dtr --layout --to zh manual.txt
@@ -32,17 +54,21 @@ manz nc
 manz -u nc
 ```
 
+命令行位置参数是文件名。直接翻译一段文字可用管道或 `dtr <<< 'Hello!'`（Bash、Zsh）。
+
 选中英文后按 **Super+T**，工具读取 Wayland PRIMARY 选区并译成中文。它不会悄悄翻译旧剪贴板；需要翻译复制的内容时可运行 `tr-sel --clipboard`。可用 `tr-sel --to en` 翻译成英文，`TR_SEL_STDOUT=1 tr-sel` 输出调试结果。超过 12000 字符的选区会明确报错，长文请使用 `dtr`。
 
 `dtr` 支持 `-u` / `--update`、`--no-cache`、`--clear-cache`、`--layout`、`-m` / `--message`、`--to zh|en|auto`、`--engine auto|deepseek|offline`、`--workers 0..16`。`stdout` 只输出完整译文；进度和错误走 `stderr`。任何一块失败时返回非零状态，不输出半成品。
 
 ## 在线、离线与排版
 
-普通翻译使用简洁提示词与温度 1.3；`--layout` 使用技术文档排版提示词与温度 1.0；`-m` 会在所选提示词后追加自定义指令。请求显式关闭思考模式，使温度参数生效。请求超时 60 秒，对暂时网络错误、限流及服务端错误最多重试两次。长段落会继续切分。
+普通翻译使用简洁提示词与温度 1.3；`--layout` 使用技术文档排版提示词与温度 1.0；`-m` 会在所选提示词后追加自定义指令。请求显式关闭思考模式，使温度参数生效。单次请求超时 60 秒，建立连接限时 4 秒，对暂时网络错误、限流及服务端错误最多重试两次。长段落会继续切分。
 
 分块不超过 10 块时默认串行；超过 10 块时从 2 路并发开始，根据成功完成的请求逐步增加，最多 5 路。遇到 HTTP 429 或 503 时并发减半并短暂暂停派发新请求。`--workers N` 可指定 1–16 路固定并发；`--workers 0` 恢复自适应（默认）。结果始终按原文顺序输出；分块数少于指定并发数时，以分块数为上限。固定并发不自动收缩，请谨慎调高。
 
-默认引擎优先 DeepSeek。若失败，会尝试 `sdcv` + ECDICT；离线词典只支持英译中、不超过 4 个词和 80 字符的单词或短语。**离线译文不写入缓存**。超出范围时会同时报告在线错误和离线词典限制。配置 `ENGINE=offline` 可以让 Super+T 只用词典。
+默认模式下，未命中缓存时先用 DeepSeek。自动英译中时，遇到拨号或 DNS 连接失败，本次调用的后续分块直接转到离线翻译，下次调用重新尝试在线。每块在线尝试总时间最多 60 秒，120 字符以内最多 12 秒。
+
+离线仅支持英译中。短输入优先查询 `sdcv` + ECDICT，忽略常见首尾标点并尝试不同大小写。未收录的单词明确报错。多词输入未命中、超过 4 个词或 80 字符、含换行的文本交给已安装的本地模型。离线模型不执行自定义提示词。**离线译文不写入缓存**。用 `dtr --engine offline` 或在配置中为 Super+T 设置 `ENGINE=offline` 可以跳过在线请求。
 
 默认目标语言根据原文中汉字与拉丁字母的数量判断；混排材料建议显式传 `--to`。`manz` 总是指定中文目标；翻译失败时显示原始 man 页。
 
@@ -54,7 +80,9 @@ manz -u nc
 
 ## 缓存与配置
 
-DeepSeek 成功译文存在 `~/.cache/dtr/`。键包含原文、目标语言、模型、提示词版本、排版模式和 `-m` 内容。`-u` 强制刷新，`--no-cache` 跳过读写，`--clear-cache` 清空。失败和离线结果不写入。
+`dtr` 默认会先查已有的在线译文，断网时也可以命中。强制离线模式（`--engine offline`）和 Super+T 均跳过缓存读写。**离线翻译不会新增或覆盖缓存**，即使使用 `-u` 也一样。
+
+`dtr` 将 DeepSeek 成功译文保存在 `~/.cache/dtr/`。键包含原文、目标语言、模型、提示词版本、排版模式和 `-m` 内容。`-u` 强制刷新，`--no-cache` 跳过读写，`--clear-cache` 清空。失败和离线结果不写入。
 
 配置在 `~/.config/tr-sel/config`，权限建议为 600。**不要提交真实密钥。**
 

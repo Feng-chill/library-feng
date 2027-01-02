@@ -1,0 +1,12 @@
+# 本机配置、构建产物、词典和模型
+/config
+/trtool
+/dtr
+/ecdict-*.zip
+/stardict-*/
+*.argosmodel
+/translate-en_zh-*/
+/offline/
+/venv/
+/.venv/
+__pycache__/
