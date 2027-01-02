@@ -21,19 +21,47 @@ printf 'Apple!\n' | dtr --engine offline --no-cache
 
 ### 2. 按需安装离线整句翻译
 
-只查单词可以跳过这一步。在同一目录执行 [模型安装脚本](install-offline.sh)。
+只用在线翻译和 ECDICT 查词时可以跳过这一步。离线整句翻译使用 [腾讯 Hy-MT2-1.8B Q6_K](https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/tree/6c541cd9ceb0f6ae60efb2c29fb597a498203db1)，需要系统 Python 3.9+ 和支持 Unix 套接字、空闲卸载的 `llama-server`。模型约 1.47 GB，仓库不包含权重。参见 [模型许可证](HY-MT-LICENSE)。
+
+已有 llama.cpp 时，在 `tools/dtr` 中执行以下命令。旧版用户先运行上面的 `./install.sh` 更新 Go 程序。
 
 ```bash
-sudo apt install python3-venv
 ./install-offline.sh
 printf 'I am reading a book.\n' | dtr --engine offline --no-cache
 ```
 
-这条命令应输出“我在读一本书”。安装一次后，`dtr` 和 Super+T 都能在断网时翻译英文句子，无需 API 密钥或后台服务。
+[安装脚本](install-offline.sh) 优先使用 `DTR_LLAMA_SERVER` 指定的可执行文件，其次查找上次保存的路径、系统 PATH 和 `~/apps/llama.cpp/build/bin/llama-server`。首次安装会下载并校验模型，后续安装复用校验通过的文件。已有同版本 GGUF 时可以完全离线安装。
 
-脚本从 [Argos 模型索引列出的地址](https://github.com/argosopentech/argospm-index/blob/main/index.json) 下载英译中 1.9 模型并校验 SHA-256，用系统 Python 3.12 建立独立环境（优先使用已安装的 `uv`，否则使用 `venv` 和 `pip`）。模型和依赖安装在 `~/.local/share/tr-sel/offline/`，实测占用约 243–271 MiB，仓库不包含模型权重。原始 OPUS-MT 模型的署名及 CC BY 4.0 许可说明见该目录下的 `translate-en_zh-1_9/README.md`。
+```bash
+DTR_LLAMA_SERVER=/path/to/llama-server ./install-offline.sh /path/to/Hy-MT2-1.8B-Q6_K.gguf
+```
 
-已有模型包时可运行 `./install-offline.sh /path/to/translate-en_zh-1_9.argosmodel`。这会跳过模型下载，安装 Python 依赖仍可能需要联网。
+<details>
+<summary>尚未安装 llama.cpp 时，从源码构建已测试的版本</summary>
+
+在 `tools/dtr` 中运行，下面的命令使用新目录 `~/apps/dtr-llama.cpp`，不改动其他 llama.cpp 安装。
+
+```bash
+sudo apt install python3 build-essential cmake git libssl-dev
+(
+    set -e
+    dir="$HOME/apps/dtr-llama.cpp"
+    mkdir -p "$HOME/apps"
+    mkdir "$dir"
+    git -C "$dir" init
+    git -C "$dir" fetch --depth 1 https://github.com/ggml-org/llama.cpp.git adb55e5148dc93bcdca7212a2d1df3ccc422959a
+    git -C "$dir" checkout --detach FETCH_HEAD
+    cmake -S "$dir" -B "$dir/build" -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_UI=OFF
+    cmake --build "$dir/build" --target llama-server -j 4
+    DTR_LLAMA_SERVER="$dir/build/bin/llama-server" ./install-offline.sh
+)
+```
+
+</details>
+
+模型、脚本和服务路径保存在 `~/.local/share/tr-sel/offline/hy-mt/`。首次使用时按需启动 CPU 推理服务，只通过当前用户目录下的 Unix 套接字通信，不监听 TCP 端口。连续翻译会复用进程，空闲 5 分钟后卸载模型，下一次请求自动加载。离线长文建议使用 `dtr --engine offline --workers 1`。
+
+从 OPUS-MT 升级后无需 Python 虚拟环境。安装脚本保留旧文件，验证混元正常工作后可移除 `~/.local/share/tr-sel/offline/` 下旧版专用的 `translate-en_zh-1_9/`、`venv/` 和旧入口 `offline.py`。请保留 `hy-mt/`。
 
 ### 3. 按需启用在线翻译
 
@@ -68,7 +96,7 @@ manz -u nc
 
 默认模式下，未命中缓存时先用 DeepSeek。自动英译中时，遇到拨号或 DNS 连接失败，本次调用的后续分块直接转到离线翻译，下次调用重新尝试在线。每块在线尝试总时间最多 60 秒，120 字符以内最多 12 秒。
 
-离线仅支持英译中。短输入优先查询 `sdcv` + ECDICT，忽略常见首尾标点并尝试不同大小写。未收录的单词明确报错。多词输入未命中、超过 4 个词或 80 字符、含换行的文本交给已安装的本地模型。离线模型不执行自定义提示词。**离线译文不写入缓存**。用 `dtr --engine offline` 或在配置中为 Super+T 设置 `ENGINE=offline` 可以跳过在线请求。
+离线仅支持英译中。短输入优先查询 `sdcv` + ECDICT，忽略常见首尾标点并尝试不同大小写。未收录的单词明确报错。多词输入未命中、超过 4 个词或 80 字符、含换行的文本交给已安装的本地模型。混元后端提供技术术语提示，并对手册用法区、命令选项和路径等做保护。若重试后仍检测到参数变化，会保留该行原文。离线模型不执行自定义提示词。**离线译文不写入缓存**。用 `dtr --engine offline` 或在配置中为 Super+T 设置 `ENGINE=offline` 可以跳过在线请求。
 
 默认目标语言根据原文中汉字与拉丁字母的数量判断；混排材料建议显式传 `--to`。`manz` 总是指定中文目标；翻译失败时显示原始 man 页。
 
@@ -106,7 +134,8 @@ DICT_DIR=~/.local/share/tr-sel/dict/stardict-ecdict-2.4.2
 ## 开发与记录
 
 ```bash
-go test ./...
+go test -race ./...
+python3 -m unittest test_offline
 go build -o trtool .
 ```
 

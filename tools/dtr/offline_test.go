@@ -49,19 +49,15 @@ func TestOfflineLookup(t *testing.T) {
 func TestOfflineSentence(t *testing.T) {
 	stubDictionary(t)
 	t.Setenv("HOME", t.TempDir())
-	root := homePath(".local", "share", "tr-sel", "offline")
-	if err := os.MkdirAll(filepath.Join(root, "venv", "bin"), 0755); err != nil {
+	root := homePath(".local", "share", "tr-sel", "offline", "hy-mt")
+	if err := os.MkdirAll(root, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "offline.py"), nil, 0644); err != nil {
-		t.Fatal(err)
-	}
-	script := `#!/bin/sh
-[ "$1" = -I ] && [ -f "$2" ] || exit 1
-text=$(/bin/cat)
-printf '译文 %s\n' "$text"
+	script := `import sys
+assert sys.flags.isolated and sys.prefix == sys.base_prefix
+print("译文 " + sys.stdin.read())
 `
-	if err := os.WriteFile(filepath.Join(root, "venv", "bin", "python"), []byte(script), 0755); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "translate.py"), []byte(script), 0644); err != nil {
 		t.Fatal(err)
 	}
 	for _, in := range []string{"It works.", "The computer is not connected to the network.", "One.\n\nTwo."} {

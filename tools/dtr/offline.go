@@ -79,13 +79,13 @@ func offline(ctx context.Context, input, target, dictDir string) (string, error)
 		}
 	}
 	root := homePath(".local", "share", "tr-sel", "offline")
-	script := filepath.Join(root, "offline.py")
+	script := filepath.Join(root, "hy-mt", "translate.py")
 	if _, err := os.Stat(script); err != nil {
 		return "", errors.New("未安装英译中离线模型，请运行 install-offline.sh")
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, filepath.Join(root, "venv", "bin", "python"), "-I", script)
+	cmd := exec.CommandContext(cmdCtx, "/usr/bin/python3", "-I", script)
 	cmd.Stdin = strings.NewReader(input)
 	data, err := cmd.Output()
 	if cmdCtx.Err() != nil {

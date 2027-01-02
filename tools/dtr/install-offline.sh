@@ -1,46 +1,72 @@
 #!/usr/bin/env bash
-# 可选的本地英译中模型，运行时无需网络。
+# 为当前用户安装可选的混元英译中后端，复用本机的 llama.cpp。
 set -euo pipefail
 if (( $# > 1 )); then
-    echo "用法: $0 [模型文件.argosmodel]" >&2
+    echo "用法: $0 [Hy-MT2-1.8B-Q6_K.gguf]" >&2
     exit 2
 fi
-script_dir="$(cd "$(dirname "$0")" && pwd)"
-root="$HOME/.local/share/tr-sel/offline"
-model=translate-en_zh-1_9
-sha256=433e7c4f034d87fbe2353161e05f18646d7999452f801a4e1f0378522b9850ab
-deps=(ctranslate2==4.9.5 sentencepiece==0.2.3 numpy==2.6.0 pyyaml==6.0.5)
-python="$root/venv/bin/python"
-archive="${1:-}"
-mkdir -p "$root"
-tmp="$(mktemp -d "$root/.install.XXXXXXXX")"
-trap 'rm -rf "$tmp"' EXIT
-
-if [[ -z "$archive" ]]; then
-    archive="$tmp/$model.argosmodel"
-    curl -fL --retry 3 --connect-timeout 15 "https://argos-net.com/v1/$model.argosmodel" -o "$archive"
+src="$(cd "$(dirname "$0")" && pwd)"
+root="$HOME/.local/share/tr-sel/offline/hy-mt"
+file=Hy-MT2-1.8B-Q6_K.gguf
+revision=6c541cd9ceb0f6ae60efb2c29fb597a498203db1
+sha256=d98fe604dec1f28f58f80d7d560f7177e584d3b8e5835862687660e5ff97cb40
+server="${DTR_LLAMA_SERVER:-}"
+if [[ -z "$server" && -s "$root/server.path" ]]; then
+    previous="$(cat "$root/server.path")"
+    if [[ -x "$previous" ]]; then server="$previous"; fi
 fi
-if [[ "$(sha256sum < "$archive" | cut -d' ' -f1)" != "$sha256" ]]; then
-    echo "模型 SHA-256 校验失败，请重新下载。" >&2
+if [[ -z "$server" ]]; then
+    server="$(command -v llama-server || true)"
+fi
+server="${server:-$HOME/apps/llama.cpp/build/bin/llama-server}"
+if [[ ! -f "$server" || ! -x "$server" ]]; then
+    echo '未找到 llama-server。请查看 README 的快速开始，或用 DTR_LLAMA_SERVER 指定可执行文件路径。' >&2
     exit 1
 fi
-unzip -q "$archive" -d "$tmp"
-
-if command -v uv >/dev/null 2>&1; then
-    if [[ ! -x "$python" ]]; then
-        uv venv --python /usr/bin/python3 --no-project "$root/venv"
-    fi
-    uv pip install --python "$python" --only-binary=:all: "${deps[@]}"
-else
-    if [[ ! -x "$python" ]] || ! "$python" -m pip --version >/dev/null 2>&1; then
-        /usr/bin/python3 -m venv "$root/venv"
-    fi
-    "$python" -m pip install --only-binary=:all: "${deps[@]}"
+server="$(realpath "$server")"
+help="$("$server" --help 2>&1)"
+if [[ "$help" != *"--sleep-idle-seconds"* || "$help" != *".sock"* ]]; then
+    echo '请升级 llama.cpp，需支持 Unix 套接字和空闲卸载。' >&2
+    exit 1
 fi
+/usr/bin/python3 -I -c 'import sys; assert sys.version_info >= (3, 9), "需要 Python 3.9+"'
+umask 077
+mkdir -p "$root"
+chmod 700 "$root"
+tmp="$(mktemp -d "$root/.install.XXXXXXXX")"
+trap 'rm -r -- "$tmp"' EXIT
 
-# 先验证模型和推理脚本，再更新现有安装。
-install -m 644 "$script_dir/offline.py" "$tmp/offline.py"
-printf 'This is an offline translation test.' | "$python" -I "$tmp/offline.py"
-cp -R "$tmp/$model" "$root/"
-install -m 644 "$tmp/offline.py" "$root/offline.py"
-echo "英译中模型安装完成，dtr 和 Super+T 均可使用。"
+verify() {
+    [[ -f "$1" ]] && [[ "$(sha256sum < "$1" | cut -d" " -f1)" == "$sha256" ]]
+}
+
+if [[ -n "${1:-}" ]]; then
+    if ! verify "$1"; then
+        echo '模型文件不存在或 SHA-256 校验失败。' >&2
+        exit 1
+    fi
+    if [[ ! "$1" -ef "$root/$file" ]]; then
+        cp --reflink=auto -- "$1" "$tmp/$file"
+    fi
+elif verify "$root/$file"; then
+    echo '复用已校验的本地模型。'
+else
+    curl -fL --retry 3 --connect-timeout 15 \
+        "https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/$revision/$file" \
+        -o "$tmp/$file"
+fi
+if [[ -f "$tmp/$file" ]]; then
+    if ! verify "$tmp/$file"; then
+        echo '模型 SHA-256 校验失败，未替换现有模型。' >&2
+        exit 1
+    fi
+    mv -- "$tmp/$file" "$root/$file"
+fi
+printf '%s\n' "$server" > "$tmp/server.path"
+install -m 600 "$src/offline.py" "$tmp/translate.py"
+install -m 600 "$src/HY-MT-LICENSE" "$tmp/LICENSE.txt"
+for name in server.path LICENSE.txt translate.py; do
+    mv -- "$tmp/$name" "$root/$name"
+done
+printf 'This is an offline translation test.' | /usr/bin/python3 -I "$root/translate.py"
+echo '混元英译中后端已安装。请确保已运行当前版本的 ./install.sh。'
